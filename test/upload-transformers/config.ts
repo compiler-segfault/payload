@@ -43,6 +43,7 @@ import {
   countingDynamicOnlySharp,
   pdfCoverTransformer,
   pdfPreviewTransformer,
+  pngBadgeTransformer,
   requestVariantsTransformer,
   testTransformers,
 } from './transformerFixtures.js'
@@ -104,7 +105,17 @@ export default buildConfigWithDefaults({
               ],
             },
             [severalOwnersMediaSlug]: {
-              variants: [{ name: 'thumbnail', height: 100, width: 100 }],
+              variants: [
+                { name: 'thumbnail', height: 100, width: 100 },
+                // Named as `pngBadgeTransformer` would name its `badge` variant.
+                {
+                  name: 'square',
+                  generateImageName: ({ extension, originalName }) =>
+                    `${originalName}-badge.${extension}`,
+                  height: 50,
+                  width: 50,
+                },
+              ],
             },
           },
         }),
@@ -133,6 +144,7 @@ export default buildConfigWithDefaults({
         ...contractTransformers,
         pdfPreviewTransformer,
         pdfCoverTransformer,
+        pngBadgeTransformer,
       ],
     },
   },

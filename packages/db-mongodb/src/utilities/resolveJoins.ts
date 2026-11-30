@@ -5,8 +5,9 @@ import {
   buildVersionCollectionFields,
   combineQueries,
   getQueryDraftsSort,
+  hasDraftsEnabled,
 } from 'payload'
-import { fieldShouldBeLocalized } from 'payload/shared'
+import { fieldShouldBeLocalized, getObjectDotNotation } from 'payload/shared'
 
 import type { MongooseAdapter } from '../index.js'
 
@@ -230,6 +231,7 @@ export async function resolveJoins({
       const sort = buildSortParam({
         adapter,
         config: adapter.payload.config,
+        draftsEnabled: hasDraftsEnabled(targetConfig),
         fields,
         locale,
         sort: useDrafts
@@ -292,9 +294,31 @@ export async function resolveJoins({
 
       countFromDatabase += count
 
+      // A polymorphic join can mix draft and published targets, which sort by different keys
+      // for the same field (`version.title` and `title`), so group them by the field itself
+      const sortKeys = Object.keys(sort).map((key) => ({
+        logical: getLogicalSortKey({ key, useDrafts }),
+        physical: key,
+      }))
+      const logicalSort: Record<string, string> = {}
+      for (const { logical, physical } of sortKeys) {
+        logicalSort[logical] ??= sort[physical]!
+      }
+
       for (const result of results) {
         if (useDrafts) {
           result.id = result.parent
+        }
+
+        const sortValues: Record<string, unknown> = {}
+        for (const { logical, physical } of sortKeys) {
+          if (!(logical in sortValues)) {
+            // `transform` has already renamed `_id` to `id`
+            sortValues[logical] = getObjectDotNotation<unknown>(
+              result,
+              physical === '_id' ? 'id' : physical,
+            )
+          }
         }
 
         const parentValues = getByPathWithArrays(result, dbFieldName) as (
@@ -325,30 +349,50 @@ export async function resolveJoins({
           if (!grouped[parentKey]) {
             grouped[parentKey] = {
               docs: [],
-              sort,
+              sort: {},
             }
+          }
+
+          for (const [key, direction] of Object.entries(logicalSort)) {
+            grouped[parentKey].sort[key] ??= direction
           }
 
           // Always store the ObjectID reference in polymorphic format
           grouped[parentKey].docs.push({
             ...result,
             __joinData: joinData,
+            __sortValues: sortValues,
           })
         }
       }
     }
 
     for (const results of Object.values(grouped)) {
+      // Match MongoDB's order: missing or null values come first when ascending and last when descending
       results.docs.sort((a, b) => {
         for (const [fieldName, sortOrder] of Object.entries(results.sort)) {
-          const sort = sortOrder === 'asc' ? 1 : -1
-          const aValue = a[fieldName] as Date | number | string
-          const bValue = b[fieldName] as Date | number | string
+          const direction = sortOrder === 'asc' ? 1 : -1
+          const aValue = getSortValue({
+            direction,
+            value: (a.__sortValues as Record<string, unknown>)[fieldName],
+          })
+          const bValue = getSortValue({
+            direction,
+            value: (b.__sortValues as Record<string, unknown>)[fieldName],
+          })
+
+          if (aValue === undefined || bValue === undefined) {
+            if (aValue !== bValue) {
+              return (aValue === undefined ? -1 : 1) * direction
+            }
+            continue
+          }
+
           if (aValue < bValue) {
-            return -1 * sort
+            return -1 * direction
           }
           if (aValue > bValue) {
-            return 1 * sort
+            return 1 * direction
           }
         }
         return 0
@@ -479,6 +523,64 @@ function buildJoinProjection(
   }
 
   return projection
+}
+
+/**
+ * Maps a sort key to the field it sorts by. Draft targets sort by `version.title` or `parent`,
+ * published targets by `title` or `_id`.
+ */
+function getLogicalSortKey({ key, useDrafts }: { key: string; useDrafts: boolean }): string {
+  if (key === '_id') {
+    return 'id'
+  }
+
+  if (useDrafts) {
+    if (key === 'parent') {
+      return 'id'
+    }
+
+    if (key.startsWith('version.')) {
+      return key.slice('version.'.length)
+    }
+  }
+
+  return key
+}
+
+type SortValue = Date | number | string
+
+/**
+ * Returns the value MongoDB sorts by, or `undefined` when it's missing or null.
+ * Arrays sort by their lowest element when ascending and their highest when descending.
+ */
+function getSortValue({
+  direction,
+  value,
+}: {
+  direction: -1 | 1
+  value: unknown
+}): SortValue | undefined {
+  if (!Array.isArray(value)) {
+    return value === null ? undefined : (value as SortValue | undefined)
+  }
+
+  let result: SortValue | undefined
+
+  for (const each of value as (null | SortValue | undefined)[]) {
+    if (each === undefined || each === null) {
+      // null sorts below everything else, so it's the lowest element when ascending
+      if (direction === 1) {
+        return undefined
+      }
+      continue
+    }
+
+    if (result === undefined || (direction === 1 ? each < result : each > result)) {
+      result = each
+    }
+  }
+
+  return result
 }
 
 /**
